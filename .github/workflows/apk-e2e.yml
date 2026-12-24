@@ -2,8 +2,20 @@ name: Synthetic APK emulator check
 on:
   workflow_dispatch:
     inputs:
+      release_id:
+        description: Exact draft release ID in this repository
+        required: true
+        type: string
       asset_id:
         description: Exact draft release APK asset ID in this repository
+        required: true
+        type: string
+      asset_name:
+        description: Expected exact APK filename
+        required: true
+        type: string
+      asset_size:
+        description: Expected APK byte count
         required: true
         type: string
       sha256:
@@ -26,12 +38,19 @@ permissions:
   contents: read
 jobs:
   emulator:
+    # Draft release visibility requires push access. This token is limited to this QA repository.
+    # No release mutation is performed. Keep global permissions read-only.
+    permissions:
+      contents: write
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
       ANDROID_SERIAL: emulator-5554
       IMAGE: system-images;android-30;default;x86_64
+      RELEASE_ID: ${{ inputs.release_id }}
       ASSET_ID: ${{ inputs.asset_id }}
+      EXPECTED_NAME: ${{ inputs.asset_name }}
+      EXPECTED_SIZE: ${{ inputs.asset_size }}
       EXPECTED_SHA: ${{ inputs.sha256 }}
       TARGET_PACKAGE: ${{ inputs.package_name }}
       TARGET_VERSION: ${{ inputs.version_name }}
@@ -46,21 +65,28 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          [[ "$ASSET_ID" =~ ^[0-9]+$ && "$EXPECTED_SHA" =~ ^[a-fA-F0-9]{64}$ ]]
+          [[ "$RELEASE_ID" =~ ^[0-9]+$ && "$ASSET_ID" =~ ^[0-9]+$ && "$EXPECTED_SHA" =~ ^[a-fA-F0-9]{64}$ ]]
+          [[ "$EXPECTED_NAME" =~ ^[A-Za-z0-9._-]+\.apk$ && "$EXPECTED_SIZE" =~ ^[1-9][0-9]*$ ]]
           [[ "$TARGET_PACKAGE" =~ ^[A-Za-z][A-Za-z0-9_.]+$ && "$TARGET_CODE" =~ ^[0-9]+$ && "$TARGET_VERSION" =~ ^[A-Za-z0-9._-]+$ ]]
-          # Read scope may not expose drafts; fail closed if that is the case.
-          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" > "$RUNNER_TEMP/releases.json"
+          # Fetch only the exact requested release, never enumerate or accept public releases.
+          gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" > "$RUNNER_TEMP/release.json"
           python3 - <<'PY'
           import json,os,pathlib
-          pages=json.loads(pathlib.Path(os.environ["RUNNER_TEMP"],"releases.json").read_text())
-          matches=[(release,asset) for page in pages for release in page for asset in release.get("assets",[]) if str(asset["id"])==os.environ["ASSET_ID"]]
-          assert len(matches)==1, "Expected draft asset is not visible with this token; do not publish or bypass"
-          release,asset=matches[0]
-          assert release.get("draft") is True and asset["name"].endswith(".apk"), "Only an APK attached to a draft in this repository is accepted"
+          temp=pathlib.Path(os.environ["RUNNER_TEMP"])
+          release=json.loads((temp/"release.json").read_text())
+          assert str(release["id"])==os.environ["RELEASE_ID"] and release.get("draft") is True, "Only the exact draft is accepted"
+          matches=[asset for asset in release.get("assets",[]) if str(asset["id"])==os.environ["ASSET_ID"]]
+          assert len(matches)==1, "Expected asset is not attached to the exact draft"
+          asset=matches[0]
+          assert asset["name"]==os.environ["EXPECTED_NAME"] and asset.get("state")=="uploaded", "Draft asset filename or upload state mismatch"
+          assert asset["size"]==int(os.environ["EXPECTED_SIZE"]), "Draft asset size mismatch"
+          assert asset.get("digest")=="sha256:"+os.environ["EXPECTED_SHA"].lower(), "Draft asset digest mismatch"
+          (temp/"asset-size.txt").write_text(str(asset["size"]))
           PY
           gh api -H 'Accept: application/octet-stream' "repos/$GITHUB_REPOSITORY/releases/assets/$ASSET_ID" > "$RUNNER_TEMP/target.apk"
           printf '%s  %s\n' "${EXPECTED_SHA,,}" "$RUNNER_TEMP/target.apk" | sha256sum -c -
-          rm "$RUNNER_TEMP/releases.json"
+          test "$(stat -c %s "$RUNNER_TEMP/target.apk")" = "$(cat "$RUNNER_TEMP/asset-size.txt")"
+          rm "$RUNNER_TEMP/release.json" "$RUNNER_TEMP/asset-size.txt"
       - name: Install exact SDK and build independent synthetic caller with ephemeral debug key
         shell: bash
         run: |
