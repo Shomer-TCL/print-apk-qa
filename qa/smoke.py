@@ -106,17 +106,70 @@ def deferred():
     until("old modal retained",lambda:has("Save as photos"));shot("modal-still-open")
     key("KEYCODE_BACK");expect_page(1);shot("modal-deferred-result");home_back()
     print("PASS external share deferred while modal open",flush=True)
+def matching_row(title, state):
+    # Find one enabled clickable row whose own descendants contain both pieces
+    # of visible identity. Do not combine labels from unrelated rows.
+    matches=[]
+    for n in nodes():
+        if n.get("clickable")!="true" or n.get("enabled")!="true":continue
+        labels=[c.get("text","") for c in n.iter("node")]
+        if any(text in title for text in labels) and any(state(text) for text in labels):
+            matches.append(n)
+    return matches[0] if len(matches)==1 else None
+def address_fields():
+    # The address row consists of four octet fields separated by three dots.
+    # Include empty fields and reject any ambiguous layout.
+    matches=[]
+    for n in nodes():
+        labels=[c.get("text","") for c in n.findall("node")]
+        if labels.count(".")!=3 or any(t and t!="." and not re.fullmatch("[0-9]{1,3}",t) for t in labels):continue
+        fields=[""]
+        for text in labels:
+            if text==".":fields.append("")
+            elif text:
+                if fields[-1]:break
+                fields[-1]=text
+        else:
+            matches.append((n,tuple(fields)))
+    return matches[0] if len(matches)==1 else None
+def manual_mock():
+    # Tabs are navigated with the keypad; do not tap their text labels.
+    for attempt in range(3):
+        if has("Printer IP address"):break
+        key("KEYCODE_DPAD_RIGHT")
+    until("manual address form",lambda:has("Printer IP address"))
+    for attempt in range(3):
+        current=address_fields()
+        if current is not None and current[0].get("focused")=="true":break
+        key("KEYCODE_DPAD_DOWN")
+    row,fields=until("focused address fields",lambda:(p:=address_fields()) and p[0].get("focused")=="true" and p)
+    # Only these two known initial states are safe: the emulator's synthetic
+    # subnet is prefilled or all four boxes are empty. Never probe another IP.
+    if fields==("","","",""):
+        for code in ("1","0","STAR","0","STAR","2","STAR"):key("KEYCODE_"+code)
+        until("exact synthetic prefix and empty final octet",lambda:(p:=address_fields()) and p[1]==("10","0","2",""))
+    else:
+        assert fields==("10","0","2",""), "unexpected initial address; stop without probing"
+    key("KEYCODE_2")
+    until("exact synthetic loopback address",lambda:(p:=address_fields()) and p[1]==("10","0","2","2"))
+    shot("mock-manual-address")
+    # The final digit initiates the automatic probe; verify its result before adding.
+    until("only mock printer probed",lambda:has("Found printer") and any(n.get("text","").startswith("Synthetic Loopback · ") for n in nodes()) and (n:=node("Add printer")) is not None and n.get("enabled")=="true",45)
+    tap_any("Add printer")
 def active_job():
     reset();open_pdf("view","two.pdf");expect_page(2)
     tap_any("Print")
     until("printer picker",lambda:has("By IP address") or has("Add by IP address"))
-    tap_any("By IP address","Add by IP address")
-    until("manual address form",lambda:has("Printer IP address"))
-    for code in ("1","0","STAR","0","STAR","2","STAR","2"):key("KEYCODE_"+code)
-    # Wait for an actual enabled add action, not merely a displayed label.
-    until("mock printer probed",lambda:(n:=node("Add printer")) is not None and n.get("enabled")=="true",45)
-    tap_any("Add printer");expect_page(2)
-    until("selected synthetic printer",lambda:any("Synthetic Loopback" in n.get("text","") for n in nodes()))
+    try:
+        row=until("exact discovered mock printer",lambda:matching_row(("Synthetic Loopback",),lambda t:t=="Ready · 2.2"),15)
+    except AssertionError:
+        manual_mock()
+    else:
+        # The unique known synthetic printer is already available; choose it.
+        shot("mock-discovered")
+        tap_any("Synthetic Loopback")
+    expect_page(2)
+    until("selected synthetic printer",lambda:has("Synthetic Loopback"))
     tap_any("Print")
     until("cleartext confirmation",lambda:has("Print without encryption?"))
     tap_any("Print anyway")
@@ -125,18 +178,20 @@ def active_job():
     shot("mock-running")
     assert not (A.mock/"job-finished").exists()
     open_pdf("send","one.pdf");expect_page(1);shot("mock-running-other-preview")
+    assert has("one") or has("one.pdf")
     assert not (A.mock/"finish").exists() and not (A.mock/"job-finished").exists()
     assert not any((A.mock/x).exists() for x in ("cancel-seen","job-disconnected","job-timeout"))
     key("KEYCODE_BACK")
-    until("Home while mock job held",lambda:has("No printer chosen yet") or has("Synthetic Loopback"))
+    until("Home while mock job held",lambda:has("Print Queue") and has("Synthetic Loopback"))
     key("KEYCODE_4")
-    # The original job's title must be present within the queue, not just in the old screen.
-    until("original two-page job visible in queue",lambda:has("two") or has("two.pdf"))
+    # Verify the original title, running state and exact synthetic printer all
+    # belong to one queue row, rather than accepting text from another screen.
+    until("original active two-page job in queue",lambda:has("Print Queue") and matching_row(("two","two.pdf"),lambda t:bool(re.fullmatch(r"(?:Sending page [0-9]+ of 2|Printing) · Synthetic Loopback",t))))
     shot("mock-original-queue")
     assert not any((A.mock/x).exists() for x in ("cancel-seen","job-disconnected","job-timeout","job-finished"))
     (A.mock/"finish").touch()
     until("mock completes only after explicit release",lambda:(A.mock/"job-finished").exists(),30)
-    until("terminal success visible",lambda:has("Printed") or has("Sent to printer"),45)
+    until("same original job terminal success",lambda:has("Print Queue") and matching_row(("two","two.pdf"),lambda t:bool(re.fullmatch(r"Printed [0-9]{1,2}:[0-9]{2} [AP]M · Synthetic Loopback",t))),45)
     shot("mock-terminal")
     assert not any((A.mock/x).exists() for x in ("cancel-seen","job-disconnected","job-timeout"))
     print("PASS active original job survives external share, finishes only after mock release",flush=True)
