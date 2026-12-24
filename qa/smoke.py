@@ -75,6 +75,17 @@ def caller_task():
     print("PASS independently launched caller task restored",flush=True)
 def dirty():
     reset();open_pdf("view","two.pdf");expect_page(2)
+    # A touchscreen emulator may not yet be in keyboard mode. Establish
+    # actual focus on the preview's right-hand button before turning a page.
+    def print_focused():
+        n=node("Print")
+        return n is not None and n.get("focused")=="true"
+    for attempt in range(3):
+        if print_focused():break
+        n=node("Settings")
+        key("KEYCODE_DPAD_RIGHT" if n is not None and n.get("focused")=="true" else "KEYCODE_DPAD_DOWN")
+    until("Print focused before page turn",print_focused)
+    expect_page(2)
     key("KEYCODE_DPAD_RIGHT");expect_page(2,2)
     open_pdf("send","one.pdf")
     until("draft replacement warning",lambda:has("Open another file?"))
