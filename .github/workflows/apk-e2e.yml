@@ -1,0 +1,147 @@
+name: Synthetic APK emulator check
+on:
+  workflow_dispatch:
+    inputs:
+      asset_id:
+        description: Exact draft release APK asset ID in this repository
+        required: true
+        type: string
+      sha256:
+        description: Expected APK SHA-256
+        required: true
+        type: string
+      package_name:
+        description: Expected target package
+        required: true
+        type: string
+      version_name:
+        description: Expected target version name
+        required: true
+        type: string
+      version_code:
+        description: Expected target version code
+        required: true
+        type: string
+permissions:
+  contents: read
+jobs:
+  emulator:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      ANDROID_SERIAL: emulator-5554
+      IMAGE: system-images;android-30;default;x86_64
+      ASSET_ID: ${{ inputs.asset_id }}
+      EXPECTED_SHA: ${{ inputs.sha256 }}
+      TARGET_PACKAGE: ${{ inputs.package_name }}
+      TARGET_VERSION: ${{ inputs.version_name }}
+      TARGET_CODE: ${{ inputs.version_code }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+      - name: Fetch only authenticated draft asset and verify expected SHA
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$ASSET_ID" =~ ^[0-9]+$ && "$EXPECTED_SHA" =~ ^[a-fA-F0-9]{64}$ ]]
+          [[ "$TARGET_PACKAGE" =~ ^[A-Za-z][A-Za-z0-9_.]+$ && "$TARGET_CODE" =~ ^[0-9]+$ && "$TARGET_VERSION" =~ ^[A-Za-z0-9._-]+$ ]]
+          # Read scope may not expose drafts; fail closed if that is the case.
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" > "$RUNNER_TEMP/releases.json"
+          python3 - <<'PY'
+          import json,os,pathlib
+          pages=json.loads(pathlib.Path(os.environ["RUNNER_TEMP"],"releases.json").read_text())
+          matches=[(release,asset) for page in pages for release in page for asset in release.get("assets",[]) if str(asset["id"])==os.environ["ASSET_ID"]]
+          assert len(matches)==1, "Expected draft asset is not visible with this token; do not publish or bypass"
+          release,asset=matches[0]
+          assert release.get("draft") is True and asset["name"].endswith(".apk"), "Only an APK attached to a draft in this repository is accepted"
+          PY
+          gh api -H 'Accept: application/octet-stream' "repos/$GITHUB_REPOSITORY/releases/assets/$ASSET_ID" > "$RUNNER_TEMP/target.apk"
+          printf '%s  %s\n' "${EXPECTED_SHA,,}" "$RUNNER_TEMP/target.apk" | sha256sum -c -
+          rm "$RUNNER_TEMP/releases.json"
+      - name: Install exact SDK and build independent synthetic caller with ephemeral debug key
+        shell: bash
+        run: |
+          set -euo pipefail
+          export JAVA_HOME="$JAVA_HOME_21_X64"
+          export PATH="$JAVA_HOME/bin:$PATH"
+          sdk="$ANDROID_HOME/cmdline-tools/latest/bin"
+          "$sdk/sdkmanager" --install 'platforms;android-35' 'build-tools;35.0.1' platform-tools emulator "$IMAGE"
+          bt="$ANDROID_HOME/build-tools/35.0.1"
+          plat="$ANDROID_HOME/platforms/android-35/android.jar"
+          "$bt/apksigner" verify --min-sdk-version 30 "$RUNNER_TEMP/target.apk"
+          "$bt/aapt2" dump badging "$RUNNER_TEMP/target.apk" | sed -n '1p' > "$RUNNER_TEMP/badging.txt"
+          python3 - <<'PY'
+          import os,pathlib,re
+          s=pathlib.Path(os.environ["RUNNER_TEMP"],"badging.txt").read_text()
+          assert re.search(r"package: name='([^']+)'",s).group(1)==os.environ["TARGET_PACKAGE"]
+          assert re.search(r"versionName='([^']+)'",s).group(1)==os.environ["TARGET_VERSION"]
+          assert re.search(r"versionCode='([^']+)'",s).group(1)==os.environ["TARGET_CODE"]
+          PY
+          work="$RUNNER_TEMP/fixture"; mkdir -p "$work/classes" "$work/dex"
+          javac --release 8 -classpath "$plat" -d "$work/classes" fixture/src/qa/synthetic/document/*.java
+          jar cf "$work/classes.jar" -C "$work/classes" .
+          "$bt/d8" --min-api 23 --lib "$plat" --output "$work/dex" "$work/classes.jar"
+          "$bt/aapt2" link --manifest fixture/AndroidManifest.xml -I "$plat" -o "$work/unsigned.apk"
+          python3 - "$work" <<'PY'
+          import pathlib,sys,zipfile
+          d=pathlib.Path(sys.argv[1])
+          with zipfile.ZipFile(d/"unsigned.apk","a") as z:z.write(d/"dex/classes.dex","classes.dex")
+          PY
+          "$bt/zipalign" -f 4 "$work/unsigned.apk" "$work/aligned.apk"
+          # Only this synthetic disposable caller, never the supplied target APK.
+          keytool -genkeypair -alias synthetic -keyalg RSA -keysize 2048 -validity 2 -dname 'CN=Synthetic QA' -storetype PKCS12 -keystore "$work/fixture.p12" -storepass synthetic-local -keypass synthetic-local
+          "$bt/apksigner" sign --ks "$work/fixture.p12" --ks-key-alias synthetic --ks-pass pass:synthetic-local --out "$work/caller.apk" "$work/aligned.apk"
+          rm "$work/fixture.p12"
+      - name: Boot isolated Android 11 emulator and execute black-box checks
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -c /dev/kvm
+          sudo chown "$(id -u):$(id -g)" /dev/kvm
+          export JAVA_HOME="$JAVA_HOME_21_X64"
+          export PATH="$JAVA_HOME/bin:$ANDROID_HOME/platform-tools:$PATH"
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/avd"
+          mkdir -p "$ANDROID_AVD_HOME" "$RUNNER_TEMP/mock" "$RUNNER_TEMP/evidence"
+          echo no | "$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager" create avd -n synthetic-qa -k "$IMAGE" -f
+          "$ANDROID_HOME/emulator/emulator" -avd synthetic-qa -port 5554 -no-window -no-audio -no-boot-anim -no-snapshot -accel on -gpu swiftshader_indirect -partition-size 2048 >"$RUNNER_TEMP/emulator.log" 2>&1 &
+          emulator_pid=$!
+          cleanup() {
+            if [[ -f "$RUNNER_TEMP/mock/pid" ]]; then sudo -n kill "$(cat "$RUNNER_TEMP/mock/pid")" 2>/dev/null || true; fi
+            adb emu kill >/dev/null 2>&1 || kill "$emulator_pid" 2>/dev/null || true
+            rm -f "$RUNNER_TEMP/target.apk" "$RUNNER_TEMP/fixture/"*.apk
+          }
+          trap cleanup EXIT
+          timeout 180 adb wait-for-device
+          ready=0
+          for attempt in {1..120}; do
+            if [[ "$(adb shell getprop sys.boot_completed | tr -d '\r')" == 1 ]] && adb shell pm path android >/dev/null 2>&1; then ready=1; break; fi
+            kill -0 "$emulator_pid" || break
+            sleep 2
+          done
+          [[ "$ready" == 1 ]]
+          adb shell wm size 240x320
+          adb shell wm density 160
+          adb shell settings put global window_animation_scale 0
+          adb shell settings put global transition_animation_scale 0
+          adb shell settings put global animator_duration_scale 0
+          adb shell input keyevent KEYCODE_WAKEUP
+          adb shell wm dismiss-keyguard
+          adb install "$RUNNER_TEMP/target.apk"
+          adb install "$RUNNER_TEMP/fixture/caller.apk"
+          # Loopback 631 requires a privileged bind on some disposable runners.
+          # The mock is newly authored, local-only, contains no credential or user data.
+          sudo -n python3 qa/mock_ipp.py --state "$RUNNER_TEMP/mock" &
+          for attempt in {1..30}; do [[ -f "$RUNNER_TEMP/mock/ready" ]] && break; sleep 1; done
+          test -f "$RUNNER_TEMP/mock/ready"
+          python3 qa/smoke.py --package "$TARGET_PACKAGE" --evidence "$RUNNER_TEMP/evidence" --mock "$RUNNER_TEMP/mock"
+      - name: Preserve only synthetic screenshot evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: synthetic-ui-evidence
+          path: ${{ runner.temp }}/evidence/*.png
+          if-no-files-found: ignore
+          retention-days: 3

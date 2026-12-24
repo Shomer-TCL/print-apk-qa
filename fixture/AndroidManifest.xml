@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="qa.synthetic.document">
+  <uses-sdk android:minSdkVersion="23" android:targetSdkVersion="30"/>
+  <application android:label="Synthetic document caller">
+    <activity android:name=".Caller" android:exported="true"/>
+    <provider android:name=".Documents" android:authorities="qa.synthetic.document.content"
+      android:exported="false" android:grantUriPermissions="true"/>
+  </application>
+</manifest>
